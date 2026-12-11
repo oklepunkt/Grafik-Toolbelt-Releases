@@ -1,0 +1,116 @@
+name: KeyTween dev.47 veröffentlichen
+
+on:
+  push:
+    branches: [main]
+    paths: ['.github/releases/keytween-dev47.md', '.github/workflows/publish-keytween-dev47.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: keytween-dev47-release
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Geprüfte ZIP als Release veröffentlichen
+        shell: python
+        run: |
+          import base64, hashlib, io, json, os, re, subprocess, time, zipfile
+          from pathlib import Path
+
+          repo = 'oklepunkt/Grafik-Toolbelt-Releases'
+          if os.environ['GITHUB_REPOSITORY'] != repo:
+              raise RuntimeError('Unexpected repository')
+          tag = 'keytween-v0.1.0-dev.47'
+          name = 'KeyTween-0.1.0-dev.47.zip'
+          digest = 'e37d257fb70b902827b50e63858bc622f7dd300e8401ea71067d096551272c9b'
+          blob_sha = '9736ed866367ffba1fa9424a2f3fd6d35c6bb219'
+
+          def gh(*args):
+              return subprocess.check_output(['gh', *args], text=True)
+
+          def api(path):
+              return json.loads(gh('api', 'repos/' + repo + '/' + path))
+
+          # Read exact committed bytes; never execute anything in the plugin ZIP.
+          blob = api('git/blobs/' + blob_sha)
+          data = base64.b64decode(''.join(blob['content'].split()), validate=True)
+          if len(data) != 568445 or hashlib.sha256(data).hexdigest() != digest:
+              raise RuntimeError('ZIP bytes differ from the reviewed package')
+          with zipfile.ZipFile(io.BytesIO(data)) as archive:
+              if archive.testzip() is not None:
+                  raise RuntimeError('ZIP CRC mismatch')
+              manifest = json.loads(archive.read('KeyTween/build.json'))
+              if manifest['build'] != '0.1.0-dev.47':
+                  raise RuntimeError('Wrong plugin version')
+              if set(archive.namelist()) != {'KeyTween/build.json'} | {'KeyTween/' + path for path in manifest['files']} or len(set(archive.namelist())) != len(archive.namelist()):
+                  raise RuntimeError('Unexpected plugin package contents')
+              for path, checksum in manifest['files'].items():
+                  if hashlib.sha256(archive.read('KeyTween/' + path)).hexdigest() != checksum:
+                      raise RuntimeError('Plugin file hash mismatch')
+          Path(name).write_bytes(data)
+          notes_entry = api('contents/.github/releases/keytween-dev47.md?ref=' + os.environ['GITHUB_SHA'])
+          notes = base64.b64decode(notes_entry['content']).decode('utf-8')
+          if not re.search(r'<!-- keytween-source revision=0b264be621eaca8ed43ff23ab330ef45181dc811 -->', notes):
+              raise RuntimeError('Reviewed private source revision is missing')
+          Path('notes.md').write_text(notes)
+
+          # Drafts may not resolve through the tag endpoint. Look them up by ID
+          # through the paginated release list. Resume only exact notes/assets;
+          # never replace assets or change an already published release.
+          def find_release():
+              matches = []
+              for page in range(1, 11):
+                  batch = api('releases?per_page=100&page=' + str(page))
+                  matches.extend(r for r in batch if r['tag_name'] == tag)
+                  if len(batch) < 100:
+                      break
+              else:
+                  raise RuntimeError('Release list exceeds limit')
+              if len(matches) > 1:
+                  raise RuntimeError('Ambiguous release tag')
+              return matches[0] if matches else None
+
+          stable_tag = api('releases/latest')['tag_name']
+          release = find_release()
+          if release is None:
+              gh('release', 'create', tag, '--repo', repo, '--target', os.environ['GITHUB_SHA'],
+                 '--draft', '--prerelease', '--latest=false', '--title', 'KeyTween 0.1.0-dev.47',
+                 '--notes-file', 'notes.md', name)
+              release = find_release()
+          for attempt in range(6):
+              if release is not None:
+                  break
+              time.sleep(2)
+              release = find_release()
+          if release is None:
+              raise RuntimeError('New draft is not yet visible in the release list; left as draft')
+          release = api('releases/' + str(release['id']))
+          if (release.get('body') or '').strip() != notes.strip():
+              raise RuntimeError('Release notes differ from the reviewed source')
+          assets = release['assets']
+          if len(assets) != 1 or assets[0]['name'] != name or assets[0]['size'] != len(data) or assets[0].get('digest') != 'sha256:' + digest:
+              raise RuntimeError('Uploaded asset mismatch; release left as draft')
+          downloaded = subprocess.check_output(['gh', 'api', 'repos/' + repo + '/releases/assets/' + str(assets[0]['id']), '-H', 'Accept: application/octet-stream'])
+          if hashlib.sha256(downloaded).hexdigest() != digest:
+              raise RuntimeError('Downloaded asset mismatch; release left as draft')
+          release_path = 'releases/' + str(release['id'])
+          if release['draft']:
+              gh('api', '--method', 'PATCH', 'repos/' + repo + '/' + release_path,
+                 '-F', 'draft=false', '-f', 'make_latest=false')
+          release = api(release_path)
+          if release['draft'] or not release['prerelease']:
+              raise RuntimeError('Unexpected published release status')
+          if api('releases/latest')['tag_name'] != stable_tag:
+              raise RuntimeError('Unexpected latest Toolbelt release; inspect without replacing assets')
+          print(release['html_url'])
+
+
